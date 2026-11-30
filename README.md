@@ -1954,7 +1954,8 @@ calls answer 404 `voice_not_enabled` (`Error::NotFound`).
 
 ```rust
 use sendly::{
-    CallRecordingStatus, CallStatus, CreateCallRequest, ListCallsOptions, Sendly, TransferCallRequest,
+    CallConsent, CallConsentType, CallRecordingStatus, CallStatus, CreateCallRequest, ListCallsOptions,
+    Sendly, TransferCallRequest,
 };
 
 let client = Sendly::new("sk_live_v1_xxx");
@@ -1968,6 +1969,11 @@ let call = client
     .calls()
     .create(
         CreateCallRequest::new("+15125550123", "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b")
+            // Required: your attestation that the person agreed to be called
+            .consent(
+                CallConsent::new(CallConsentType::PriorExpressWritten, "2026-11-02T15:04:05Z")
+                    .source("Booking form"),
+            )
             .from_number(&from.phone_number)
             .context("You are calling Jordan to confirm the 3pm appointment on Tuesday.")
             .metadata_entry("crmId", "lead_8812"),

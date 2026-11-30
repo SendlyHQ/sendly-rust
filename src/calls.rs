@@ -606,6 +606,50 @@ pub struct CallRecording {
     pub content_type: Option<String>,
 }
 
+/// The kind of consent the person being called gave, for [`CallConsent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallConsentType {
+    /// Written consent, which telemarketing calls with an artificial voice need.
+    PriorExpressWritten,
+    /// Consent that was not written, enough for calls that are not telemarketing.
+    PriorExpress,
+}
+
+/// Your attestation that the person agreed to be called by an AI agent.
+/// Stored with the call; the API cannot check it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CallConsent {
+    /// The kind of consent.
+    #[serde(rename = "type")]
+    pub consent_type: CallConsentType,
+    /// When the consent was given, as an ISO 8601 timestamp. Not in the future.
+    pub captured_at: String,
+    /// Where or how the consent was captured, such as a form URL or a CRM
+    /// record id (up to 500 characters).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl CallConsent {
+    /// Creates a consent attestation of `consent_type`, captured at `captured_at`.
+    pub fn new(consent_type: CallConsentType, captured_at: impl Into<String>) -> Self {
+        Self {
+            consent_type,
+            captured_at: captured_at.into(),
+            source: None,
+        }
+    }
+
+    /// Sets where or how the consent was captured.
+    pub fn source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+}
+
 /// Request to place a call handled by an AI agent.
 ///
 /// Construct with [`CreateCallRequest::new`] and the builder methods. This
@@ -619,6 +663,12 @@ pub struct CreateCallRequest {
     pub to: String,
     /// The AI agent that talks on the call.
     pub agent_id: String,
+    /// Your attestation that the person agreed to be called. Required,
+    /// because an AI agent (Sendly's or your own) handles every call placed
+    /// over the API; set it with [`CreateCallRequest::consent`]. A call
+    /// without it is refused with `consent_required` (400).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent: Option<CallConsent>,
     /// A voice-enabled number in your workspace to call from. Required when
     /// the workspace has more than one voice-enabled number.
     #[serde(rename = "from", skip_serializing_if = "Option::is_none")]
@@ -640,10 +690,17 @@ impl CreateCallRequest {
         Self {
             to: to.into(),
             agent_id: agent_id.into(),
+            consent: None,
             from_number: None,
             context: None,
             metadata: None,
         }
+    }
+
+    /// Sets the consent attestation. Required.
+    pub fn consent(mut self, consent: CallConsent) -> Self {
+        self.consent = Some(consent);
+        self
     }
 
     /// Sets the number to call from.
@@ -878,7 +935,7 @@ impl<'a> CallsResource<'a> {
     /// # Example
     ///
     /// ```rust,no_run
-    /// use sendly::{CreateCallRequest, Sendly};
+    /// use sendly::{CallConsent, CallConsentType, CreateCallRequest, Sendly};
     ///
     /// # async fn example() -> sendly::Result<()> {
     /// let client = Sendly::new("sk_live_v1_xxx");
@@ -887,6 +944,10 @@ impl<'a> CallsResource<'a> {
     ///     .calls()
     ///     .create(
     ///         CreateCallRequest::new("+15555550123", "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b")
+    ///             .consent(
+    ///                 CallConsent::new(CallConsentType::PriorExpressWritten, "2026-11-02T15:04:05Z")
+    ///                     .source("Booking form"),
+    ///             )
     ///             .from_number("+15555550188")
     ///             .context("You are calling Jordan to confirm the 3pm appointment on Tuesday.")
     ///             .metadata_entry("crmId", "lead_8812"),
@@ -907,7 +968,7 @@ impl<'a> CallsResource<'a> {
     /// # Example
     ///
     /// ```rust,no_run
-    /// use sendly::{CreateCallRequest, IdempotentRequestOptions, Sendly};
+    /// use sendly::{CallConsent, CallConsentType, CreateCallRequest, IdempotentRequestOptions, Sendly};
     ///
     /// # async fn example() -> sendly::Result<()> {
     /// let client = Sendly::new("sk_live_v1_xxx");
@@ -915,7 +976,8 @@ impl<'a> CallsResource<'a> {
     /// let call = client
     ///     .calls()
     ///     .create_with_options(
-    ///         CreateCallRequest::new("+15555550123", "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b"),
+    ///         CreateCallRequest::new("+15555550123", "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b")
+    ///             .consent(CallConsent::new(CallConsentType::PriorExpress, "2026-11-02T15:04:05Z")),
     ///         IdempotentRequestOptions::new().idempotency_key("call-lead_8812-2026-09-12"),
     ///     )
     ///     .await?;
@@ -933,6 +995,14 @@ impl<'a> CallsResource<'a> {
         }
         if request.agent_id.trim().is_empty() {
             return Err(Error::validation("agentId is required"));
+        }
+        match &request.consent {
+            Some(consent) if !consent.captured_at.trim().is_empty() => {}
+            _ => {
+                return Err(Error::validation(
+                    "consent with type and capturedAt is required",
+                ))
+            }
         }
 
         let response = self

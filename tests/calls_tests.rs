@@ -4,9 +4,10 @@ use common::{create_test_client, setup_mock_server, TEST_API_KEY};
 use regex::Regex;
 use sendly::webhooks::Webhooks;
 use sendly::{
-    CallBilling, CallDirection, CallHandledBy, CallKind, CallRecordingStatus, CallStatus,
-    CallTranscriptSpeaker, CallTransferFailureReason, CallTransferStatus, CreateCallRequest, Error,
-    IdempotentRequestOptions, ListCallsOptions, TransferCallRequest, VoiceAgentKind,
+    CallBilling, CallConsent, CallConsentType, CallDirection, CallHandledBy, CallKind,
+    CallRecordingStatus, CallStatus, CallTranscriptSpeaker, CallTransferFailureReason,
+    CallTransferStatus, CreateCallRequest, Error, IdempotentRequestOptions, ListCallsOptions,
+    TransferCallRequest, VoiceAgentKind,
 };
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, header, header_exists, method, path, query_param};
@@ -57,6 +58,10 @@ async fn idempotency_key_of_request(mock_server: &MockServer, index: usize) -> O
         .map(|values| values.last().as_str().to_string())
 }
 
+fn consent() -> CallConsent {
+    CallConsent::new(CallConsentType::PriorExpress, "2026-11-02T15:04:05Z")
+}
+
 // ==================== create() Tests ====================
 
 #[tokio::test]
@@ -72,6 +77,11 @@ async fn test_create_sends_full_body_and_idempotency_key() {
         .and(body_json(json!({
             "to": "+15555550123",
             "agentId": AGENT_ID,
+            "consent": {
+                "type": "prior_express_written",
+                "capturedAt": "2026-11-02T15:04:05Z",
+                "source": "Booking form"
+            },
             "from": "+15555550188",
             "context": "You are calling Jordan to confirm the 3pm appointment on Tuesday.",
             "metadata": { "crmId": "lead_8812" }
@@ -85,6 +95,10 @@ async fn test_create_sends_full_body_and_idempotency_key() {
         .calls()
         .create(
             CreateCallRequest::new("+15555550123", AGENT_ID)
+                .consent(
+                    CallConsent::new(CallConsentType::PriorExpressWritten, "2026-11-02T15:04:05Z")
+                        .source("Booking form"),
+                )
                 .from_number("+15555550188")
                 .context("You are calling Jordan to confirm the 3pm appointment on Tuesday.")
                 .metadata_entry("crmId", "lead_8812"),
@@ -126,9 +140,11 @@ async fn test_create_omits_unset_optional_fields() {
     let mock_server = setup_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/calls"))
-        .and(body_json(
-            json!({ "to": "+15555550123", "agentId": AGENT_ID }),
-        ))
+        .and(body_json(json!({
+            "to": "+15555550123",
+            "agentId": AGENT_ID,
+            "consent": { "type": "prior_express", "capturedAt": "2026-11-02T15:04:05Z" }
+        })))
         .respond_with(ResponseTemplate::new(201).set_body_json(call_json("ringing")))
         .mount(&mock_server)
         .await;
@@ -136,7 +152,7 @@ async fn test_create_omits_unset_optional_fields() {
     let client = create_test_client(&mock_server.uri());
     let result = client
         .calls()
-        .create(CreateCallRequest::new("+15555550123", AGENT_ID))
+        .create(CreateCallRequest::new("+15555550123", AGENT_ID).consent(consent()))
         .await;
 
     assert!(result.is_ok(), "{:?}", result.err());
@@ -156,7 +172,7 @@ async fn test_create_with_options_sends_custom_idempotency_key() {
     let result = client
         .calls()
         .create_with_options(
-            CreateCallRequest::new("+15555550123", AGENT_ID),
+            CreateCallRequest::new("+15555550123", AGENT_ID).consent(consent()),
             IdempotentRequestOptions::new().idempotency_key("call-lead_8812-2026-09-12"),
         )
         .await;
@@ -175,7 +191,7 @@ async fn test_create_requires_to_and_agent_id_before_sending() {
 
     let missing_to = client
         .calls()
-        .create(CreateCallRequest::new("", AGENT_ID))
+        .create(CreateCallRequest::new("", AGENT_ID).consent(consent()))
         .await;
     match missing_to.unwrap_err() {
         Error::Validation { message, .. } => assert_eq!(message, "to is required"),
@@ -184,10 +200,21 @@ async fn test_create_requires_to_and_agent_id_before_sending() {
 
     let missing_agent = client
         .calls()
-        .create(CreateCallRequest::new("+15555550123", "  "))
+        .create(CreateCallRequest::new("+15555550123", "  ").consent(consent()))
         .await;
     match missing_agent.unwrap_err() {
         Error::Validation { message, .. } => assert_eq!(message, "agentId is required"),
+        other => panic!("expected Validation, got {:?}", other),
+    }
+
+    let missing_consent = client
+        .calls()
+        .create(CreateCallRequest::new("+15555550123", AGENT_ID))
+        .await;
+    match missing_consent.unwrap_err() {
+        Error::Validation { message, .. } => {
+            assert_eq!(message, "consent with type and capturedAt is required")
+        }
         other => panic!("expected Validation, got {:?}", other),
     }
 
@@ -212,7 +239,7 @@ async fn test_create_insufficient_credits_maps_to_credits_error() {
     let client = create_test_client(&mock_server.uri());
     let result = client
         .calls()
-        .create(CreateCallRequest::new("+15555550123", AGENT_ID))
+        .create(CreateCallRequest::new("+15555550123", AGENT_ID).consent(consent()))
         .await;
 
     match result.unwrap_err() {
@@ -241,7 +268,7 @@ async fn test_create_e911_required_surfaces_code() {
     let client = create_test_client(&mock_server.uri());
     let result = client
         .calls()
-        .create(CreateCallRequest::new("+15555550123", AGENT_ID))
+        .create(CreateCallRequest::new("+15555550123", AGENT_ID).consent(consent()))
         .await;
 
     match result.unwrap_err() {
@@ -274,7 +301,7 @@ async fn test_create_lines_busy_surfaces_code() {
     let client = create_test_client(&mock_server.uri());
     let result = client
         .calls()
-        .create(CreateCallRequest::new("+15555550123", AGENT_ID))
+        .create(CreateCallRequest::new("+15555550123", AGENT_ID).consent(consent()))
         .await;
 
     match result.unwrap_err() {
@@ -303,7 +330,7 @@ async fn test_create_agent_required_maps_to_validation() {
     let client = create_test_client(&mock_server.uri());
     let result = client
         .calls()
-        .create(CreateCallRequest::new("+15555550123", AGENT_ID))
+        .create(CreateCallRequest::new("+15555550123", AGENT_ID).consent(consent()))
         .await;
 
     match result.unwrap_err() {
@@ -327,7 +354,7 @@ async fn test_create_voice_not_enabled_maps_to_not_found() {
     let client = create_test_client(&mock_server.uri());
     let result = client
         .calls()
-        .create(CreateCallRequest::new("+15555550123", AGENT_ID))
+        .create(CreateCallRequest::new("+15555550123", AGENT_ID).consent(consent()))
         .await;
 
     match result.unwrap_err() {

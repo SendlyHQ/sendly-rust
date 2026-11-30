@@ -938,6 +938,10 @@ async fn test_call_from_a_number_outside_the_us_and_canada_carries_its_code() {
         .calls()
         .create(
             sendly::CreateCallRequest::new("+15555550123", "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b")
+                .consent(sendly::CallConsent::new(
+                    sendly::CallConsentType::PriorExpress,
+                    "2026-11-02T15:04:05Z",
+                ))
                 .from_number("+447700900123"),
         )
         .await
@@ -1026,10 +1030,13 @@ async fn test_daily_call_limit_is_not_retryable() {
 
     let error = client
         .calls()
-        .create(sendly::CreateCallRequest::new(
-            "+15555550123",
-            "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
-        ))
+        .create(
+            sendly::CreateCallRequest::new("+15555550123", "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b")
+                .consent(sendly::CallConsent::new(
+                    sendly::CallConsentType::PriorExpress,
+                    "2026-11-02T15:04:05Z",
+                )),
+        )
         .await
         .unwrap_err();
 
