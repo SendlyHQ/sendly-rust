@@ -22,7 +22,7 @@ Or add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-sendly = "9.0.0"
+sendly = "9.1.0"
 tokio = { version = "1", features = ["full"] }
 ```
 

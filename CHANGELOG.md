@@ -1,5 +1,13 @@
 # sendly (Rust)
 
+## 9.1.0
+
+The crate ships this with fleet release 4.8.0. Everything is additive.
+
+### Minor Changes
+
+- **Consent on agent calls.** `CreateCallRequest::consent(CallConsent::new(CallConsentType::PriorExpressWritten, captured_at))` sends the consent attestation `POST /calls` now requires, because an AI agent handles every call placed over the API. `CallConsent::source(..)` records where it was captured. A call without it is refused with `consent_required` (400). Both new types are `#[non_exhaustive]`.
+
 ## 9.0.0
 
 The crate ships this with fleet release 4.7.0. It takes a major so request types can gain fields without breaking your code again; everything else is additive.
