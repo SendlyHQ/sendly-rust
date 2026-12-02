@@ -1,8 +1,12 @@
 # sendly (Rust)
 
-## 9.2.0
+## 10.0.0
 
-Everything is additive except one change to `CallStatus`: it gains `Scheduled` and is now `#[non_exhaustive]`, so an exhaustive `match` on it needs a `_` arm.
+The crate ships this with fleet release 4.9.0.
+
+### Major Changes
+
+- **`CallStatus` is now `#[non_exhaustive]` and gains `Scheduled`.** An exhaustive `match` on `CallStatus` needs a `_` arm. Everything else in this release is additive.
 
 ### Minor Changes
 
