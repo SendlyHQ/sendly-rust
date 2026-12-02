@@ -426,6 +426,9 @@ pub struct CallForwarding {
     /// The text sent to the missed caller, `None` when none was tried.
     #[serde(default)]
     pub missed_call_text: Option<CallForwardingMissedCallText>,
+    /// The forwarded phone's final SIP code when it did not answer.
+    #[serde(default)]
+    pub sip_code: Option<i32>,
 }
 
 /// What happened to a missed-call text.
@@ -622,6 +625,19 @@ pub struct Call {
     /// reported as `"ended"`.
     #[serde(default)]
     pub hangup_class: Option<String>,
+    /// How the call ended on the phone network, `None` while live:
+    /// `"completed"`, `"busy"`, `"declined"`, `"no_answer"`, `"unavailable"`,
+    /// `"invalid_number"`, `"blocked"` (refused by the called party's phone
+    /// company, usually as suspected spam), `"rejected"`, `"network_error"`,
+    /// `"cancelled"`, `"not_placed"` or `"ended"`. A value added later comes
+    /// through as sent.
+    #[serde(default)]
+    pub end_reason: Option<String>,
+    /// The phone network's final response code when an outgoing call was not
+    /// answered, such as 486, 480 or 608. `None` while live, once answered, or
+    /// when none was received.
+    #[serde(default)]
+    pub sip_code: Option<i32>,
     /// The kind of agent that answered, `None` when no agent handled the
     /// call. Calls from before agent kinds existed read
     /// [`VoiceAgentKind::Sendly`].

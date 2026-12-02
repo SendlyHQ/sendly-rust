@@ -140,6 +140,8 @@ pub enum WebhookEventType {
     NumberRequirementsRequired,
     #[serde(rename = "number.released")]
     NumberReleased,
+    #[serde(rename = "number.health_changed")]
+    NumberHealthChanged,
     #[serde(rename = "whatsapp_account.connected")]
     WhatsappAccountConnected,
     #[serde(rename = "whatsapp_account.failed")]

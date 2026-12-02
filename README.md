@@ -2062,6 +2062,8 @@ call.duration_secs     // i64 (answered seconds; 0 until ended)
 call.credits_charged   // i64
 call.billing           // CallBilling: Metered | Settled | Unbilled
 call.hangup_class      // Option<String> (why it ended, e.g. "normal", "ring_timeout", "transferred")
+call.end_reason        // Option<String> (how it ended on the phone network, e.g. "busy", "no_answer", "blocked")
+call.sip_code          // Option<i32> (the network's final code on an unanswered outgoing call, e.g. 486, 480, 608)
 call.agent_kind        // Option<VoiceAgentKind>: Sendly | CustomLlm | Sip | Websocket (None when no agent answered)
 call.agent_fallback    // bool (your own agent couldn't be reached, so Sendly transferred the caller or took a message)
 call.transfer          // Option<CallTransfer> { to, status: Pending | Completed | Failed, failure_reason }
