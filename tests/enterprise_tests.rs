@@ -526,3 +526,127 @@ async fn test_upload_verification_document_with_content_type_sends_the_given_typ
     assert!(body.contains("name=\"workspaceId\"\r\n\r\nws_123"));
     assert!(body.contains("name=\"verificationId\"\r\n\r\nver_456"));
 }
+
+fn agent_business() -> sendly::AgentBusinessDetails {
+    sendly::AgentBusinessDetails::new(
+        "Ada LLC",
+        "https://ada.example",
+        sendly::AgentBusinessAddress::new("1 Main St", "Austin", "TX", "78701"),
+        sendly::AgentBusinessContact::new("Ada", "Lovelace", "ada@ada.example", "+15125550100"),
+        "12-3456789",
+        "Insurance Services",
+        "Policy reminders for customers who opted in.",
+        "Your policy renews on 1 Jan. Reply STOP to opt out.",
+    )
+}
+
+fn onboarding_body(status: &str) -> serde_json::Value {
+    json!({
+        "id": "onb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "externalId": "crm-42",
+        "status": status,
+        "workspaceId": "ws_9",
+        "optInPageUrl": null,
+        "tollFreeNumber": null,
+        "verificationId": null,
+        "verificationStatus": null,
+        "invitationId": null,
+        "inviteAcceptUrl": null,
+        "apiKey": { "keyId": "key_9", "name": "CRM", "keyPrefix": "sk_test_v1_a", "type": "test", "key": "sk_test_v1_secret" },
+        "steps": [{ "name": "verification", "status": "failed", "startedAt": null, "completedAt": null,
+                    "error": { "code": "resubmit_required", "message": "Fix it" } }],
+        "error": { "step": "verification", "code": "resubmit_required", "message": "Fix it" },
+        "createdAt": "2026-12-01T10:00:00.000Z",
+        "updatedAt": "2026-12-01T10:00:09.000Z",
+        "completedAt": null
+    })
+}
+
+#[tokio::test]
+async fn test_agents_onboard_sends_the_body_and_key() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/enterprise/agents"))
+        .and(wiremock::matchers::header("Idempotency-Key", "onboard-42"))
+        .and(body_json(json!({
+            "externalId": "crm-42",
+            "name": "Ada",
+            "business": {
+                "businessName": "Ada LLC",
+                "website": "https://ada.example",
+                "address": { "street": "1 Main St", "city": "Austin", "state": "TX", "zip": "78701" },
+                "contact": { "firstName": "Ada", "lastName": "Lovelace", "email": "ada@ada.example", "phone": "+15125550100" },
+                "brn": "12-3456789",
+                "useCase": "Insurance Services",
+                "useCaseSummary": "Policy reminders for customers who opted in.",
+                "sampleMessages": "Your policy renews on 1 Jan. Reply STOP to opt out."
+            },
+            "apiKey": { "type": "test" }
+        })))
+        .respond_with(ResponseTemplate::new(202).set_body_json(onboarding_body("queued")))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let request = sendly::OnboardAgentRequest::new("crm-42", "Ada", agent_business())
+        .api_key(sendly::AgentApiKeyOptions::new().key_type("test"));
+    let onboarding = client
+        .enterprise()
+        .agents()
+        .onboard_with_options(
+            request,
+            sendly::IdempotentRequestOptions::new().idempotency_key("onboard-42"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(onboarding.status, "queued");
+}
+
+#[tokio::test]
+async fn test_agents_onboard_needs_an_external_id() {
+    let mock_server = setup_mock_server().await;
+    let client = create_test_client(&mock_server.uri());
+    let result = client
+        .enterprise()
+        .agents()
+        .onboard(sendly::OnboardAgentRequest::new(
+            " ",
+            "Ada",
+            agent_business(),
+        ))
+        .await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn test_agents_get_reads_the_failed_step_and_the_key() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/enterprise/agents/onb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(onboarding_body("failed")))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let onboarding = client
+        .enterprise()
+        .agents()
+        .get("onb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .await
+        .unwrap();
+
+    assert_eq!(onboarding.workspace_id.as_deref(), Some("ws_9"));
+    assert_eq!(
+        onboarding.api_key.unwrap().key.as_deref(),
+        Some("sk_test_v1_secret")
+    );
+    assert_eq!(onboarding.error.unwrap().code, "resubmit_required");
+    assert_eq!(
+        onboarding.steps[0].error.as_ref().unwrap().code,
+        "resubmit_required"
+    );
+}

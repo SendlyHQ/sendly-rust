@@ -38,12 +38,16 @@ use crate::voice::VoiceAgentKind;
 
 /// Where a call is in its lifecycle.
 ///
-/// `Ringing` and `Active` are live; every other known variant is terminal.
-/// `Suspended` can appear on an internal (browser-to-browser) call whose
-/// media dropped and may recover.
+/// `Scheduled` is waiting for its `scheduled_at`; `Ringing` and `Active` are
+/// live; every other known variant is terminal. `Suspended` can appear on an
+/// internal (browser-to-browser) call whose media dropped and may recover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CallStatus {
+    /// Placed with [`CallsResource::schedule`] and waiting for its
+    /// `scheduled_at`; nothing has been dialled yet.
+    Scheduled,
     /// The far end is being rung; nothing has been charged yet.
     Ringing,
     /// Answered and in progress.
@@ -71,6 +75,7 @@ impl CallStatus {
     /// The status as the API spells it (e.g. `"no_answer"`).
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Scheduled => "scheduled",
             Self::Ringing => "ringing",
             Self::Active => "active",
             Self::Completed => "completed",
@@ -405,6 +410,112 @@ impl std::fmt::Display for CallTransferFailureReason {
     }
 }
 
+/// What happened to a call the number forwarded, from [`Call::forwarding`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CallForwarding {
+    /// The phone it rang (E.164).
+    pub to: String,
+    /// `ringing`, `answered`, `no_answer`, `busy`, `failed`,
+    /// `caller_hung_up` or `skipped`.
+    pub outcome: String,
+    /// True when the caller left a voicemail.
+    #[serde(default)]
+    pub voicemail_taken: bool,
+    /// The text sent to the missed caller, `None` when none was tried.
+    #[serde(default)]
+    pub missed_call_text: Option<CallForwardingMissedCallText>,
+}
+
+/// What happened to a missed-call text.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CallForwardingMissedCallText {
+    /// `sent`, `skipped` or `failed`.
+    pub status: String,
+    /// Why it was skipped or failed, such as `opted_out`.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The text's message id, `None` when none was created.
+    #[serde(default)]
+    pub message_id: Option<String>,
+}
+
+/// A call's AI notes (preview), from [`CallsResource::summary`] and
+/// [`Call::summary`].
+///
+/// `status` is `"none"`, `"pending"`, `"ready"`, `"failed"` or `"skipped"`;
+/// the text fields are set only when it is `"ready"`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CallSummary {
+    /// Always `"call_summary"`.
+    #[serde(default)]
+    pub object: String,
+    /// The call the notes belong to.
+    pub call_id: String,
+    /// Where the notes are: `"none"`, `"pending"`, `"ready"`, `"failed"`
+    /// or `"skipped"`.
+    pub status: String,
+    /// A few sentences on what happened.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// What the caller wanted.
+    #[serde(default)]
+    pub caller_intent: Option<String>,
+    /// How the call ended up.
+    #[serde(default)]
+    pub outcome: Option<String>,
+    /// What should happen next; empty when nothing.
+    #[serde(default)]
+    pub next_steps: Vec<String>,
+    /// `"positive"`, `"neutral"`, `"negative"` or `"mixed"`.
+    #[serde(default)]
+    pub sentiment: Option<String>,
+    /// When someone should follow up (ISO 8601), if the caller asked.
+    #[serde(default)]
+    pub follow_up_at: Option<String>,
+    /// Why notes could not be written, when `status` is `"failed"` or
+    /// `"skipped"`.
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    /// When the notes were written (ISO 8601).
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
+/// The latest handover to a person on a call (preview), from
+/// [`Call::handover`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CallHandover {
+    /// The person's number (E.164).
+    pub to: String,
+    /// `"dialing"`, `"connected"` or `"failed"`.
+    pub status: String,
+    /// Why the agent handed over.
+    #[serde(default)]
+    pub reason: String,
+    /// What the agent told the person before connecting.
+    #[serde(default)]
+    pub briefing: String,
+    /// Why the handover failed, such as `"no_answer"` or `"declined"`.
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    /// How the person accepted: `"keypad"` or `"speech"`.
+    #[serde(default)]
+    pub accepted_by: Option<String>,
+    /// When the handover started (ISO 8601).
+    pub started_at: String,
+    /// When the caller was connected (ISO 8601).
+    #[serde(default)]
+    pub connected_at: Option<String>,
+}
+
 /// The latest transfer on a call, from [`Call::transfer`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -498,8 +609,16 @@ pub struct Call {
     /// Why the call ended (e.g. `"normal"`, `"ring_timeout"`,
     /// `"credits_exhausted"`, `"transferred"`), or `None` while it is live.
     /// With your own agent, `"agent_remote_hangup"` means it ended the call
-    /// and `"agent_byo_failed"` that it couldn't be reached. See the API
-    /// reference for the full vocabulary; anything unrecognised is
+    /// and `"agent_byo_failed"` that it couldn't be reached. A scheduled call
+    /// cancelled with [`CallsResource::cancel`] reads
+    /// `"schedule_cancelled"`; one that failed a check at its time reads
+    /// `"outside_calling_hours"`, `"do_not_call"`, `"insufficient_credits"`,
+    /// `"lines_busy"`, `"daily_call_limit"` or `"calls_not_enabled"`, and one
+    /// cancelled because the account was suspended, the key that scheduled it
+    /// was revoked, its creator left the workspace, or that creator's role or
+    /// key no longer allows `calls:write` reads `"account_suspended"`,
+    /// `"key_revoked"`, `"member_removed"` or `"permission_removed"`. See the
+    /// API reference for the full vocabulary; anything unrecognised is
     /// reported as `"ended"`.
     #[serde(default)]
     pub hangup_class: Option<String>,
@@ -515,6 +634,9 @@ pub struct Call {
     /// The latest transfer, `None` when the call was never transferred.
     #[serde(default)]
     pub transfer: Option<CallTransfer>,
+    /// Set only on a call the number forwarded to another phone.
+    #[serde(default)]
+    pub forwarding: Option<CallForwarding>,
     /// Recording state, or `None` when there is no recording.
     #[serde(default)]
     pub recording_status: Option<CallRecordingStatus>,
@@ -525,6 +647,109 @@ pub struct Call {
     /// [`CallsResource::get`]. `None` on every other read.
     #[serde(default)]
     pub transcript: Option<Vec<CallTranscriptLine>>,
+    /// The call's AI notes (preview), on [`CallsResource::get`] once call
+    /// summaries are on for the workspace. Calls a person answered have no
+    /// transcript, so they get no notes.
+    #[serde(default)]
+    pub summary: Option<CallSummary>,
+    /// The latest handover to a person (preview), on [`CallsResource::get`].
+    #[serde(default)]
+    pub handover: Option<CallHandover>,
+    /// How the person joins a call placed with
+    /// [`CallsResource::click_to_call`]; `None` on every other call.
+    #[serde(default)]
+    pub connect: Option<CallConnect>,
+    /// When Sendly rings your phone for a call placed with
+    /// [`CallsResource::schedule`] (ISO 8601); present before and after it
+    /// rings, `None` on every other call.
+    #[serde(default)]
+    pub scheduled_at: Option<String>,
+}
+
+/// How the person on a click-to-call call joins it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CallConnectType {
+    /// Join from a browser with the call's join token.
+    Browser,
+    /// Sendly rings a phone first, then dials the call's number once it
+    /// picks up.
+    Phone,
+    /// A connect type this SDK version doesn't know yet.
+    #[serde(other)]
+    Unknown,
+}
+
+impl CallConnectType {
+    /// The connect type as the API spells it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Phone => "phone",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for CallConnectType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How the person on a click-to-call call joins it, from [`Call::connect`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CallConnect {
+    /// Browser or phone.
+    #[serde(rename = "type")]
+    pub connect_type: CallConnectType,
+    /// The phone Sendly rang first (E.164); `None` for a browser call.
+    #[serde(default)]
+    pub number: Option<String>,
+    /// When that phone picked up (ISO 8601); `None` until then, and always
+    /// for a browser call.
+    #[serde(default)]
+    pub answered_at: Option<String>,
+}
+
+/// What a browser needs to join a call placed with
+/// [`CallConnectTarget::browser`], from [`HumanCall::join`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CallJoin {
+    /// A signed token that lets one browser join this call only.
+    pub token: String,
+    /// Where the Sendly calling client connects.
+    pub url: String,
+    /// When the token stops working (ISO 8601), ten minutes after it was
+    /// issued.
+    pub expires_at: String,
+}
+
+/// A call placed with [`CallsResource::click_to_call`], as that method and
+/// [`CallsResource::join_token`] return it. Derefs to [`Call`].
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct HumanCall {
+    /// The call.
+    #[serde(flatten)]
+    pub call: Call,
+    /// What a browser needs to join the call; `None` when the connect type
+    /// is phone.
+    #[serde(default)]
+    pub join: Option<CallJoin>,
+}
+
+impl std::ops::Deref for HumanCall {
+    type Target = Call;
+
+    fn deref(&self) -> &Call {
+        &self.call
+    }
 }
 
 impl Call {
@@ -646,6 +871,239 @@ impl CallConsent {
     /// Sets where or how the consent was captured.
     pub fn source(mut self, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
+        self
+    }
+}
+
+/// How you join a call placed with [`CallsResource::click_to_call`].
+///
+/// Construct with [`CallConnectTarget::browser`] or
+/// [`CallConnectTarget::phone`].
+#[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
+pub struct CallConnectTarget {
+    /// Browser or phone.
+    #[serde(rename = "type")]
+    pub connect_type: CallConnectType,
+    /// The phone to ring first (E.164), for a phone connect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    /// Shown as the caller (1-100 characters).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl CallConnectTarget {
+    /// Join from a browser; the call comes back with a join token.
+    pub fn browser() -> Self {
+        Self {
+            connect_type: CallConnectType::Browser,
+            number: None,
+            name: None,
+        }
+    }
+
+    /// Have Sendly ring `number` first and dial the call's number once it
+    /// picks up: a US or Canadian number (E.164) that isn't the number
+    /// being called, the `from` number or another Sendly number, and isn't
+    /// on the do-not-call list.
+    pub fn phone(number: impl Into<String>) -> Self {
+        Self {
+            connect_type: CallConnectType::Phone,
+            number: Some(number.into()),
+            name: None,
+        }
+    }
+
+    /// Sets the name shown as the caller.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+}
+
+/// Request to place a call that a person takes instead of an AI agent.
+///
+/// Construct with [`ClickToCallRequest::new`] and the builder methods.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ClickToCallRequest {
+    /// Number to call, E.164 (US or Canada).
+    pub to: String,
+    /// How you join the call.
+    pub connect: CallConnectTarget,
+    /// A local voice-enabled number in your workspace to call from.
+    #[serde(rename = "from", skip_serializing_if = "Option::is_none")]
+    pub from_number: Option<String>,
+    /// Record the call, or not; `None` uses the workspace setting. Nothing
+    /// announces the recording, so tell the other person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<bool>,
+    /// Longest the call may run once answered, 60-3600 seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u32>,
+    /// Optional consent attestation, stored with the call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent: Option<CallConsent>,
+    /// Up to 20 string pairs stored on the call, as on [`CreateCallRequest`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<HashMap<String, String>>,
+}
+
+impl ClickToCallRequest {
+    /// Creates a request to call `to`, joined as `connect` says.
+    pub fn new(to: impl Into<String>, connect: CallConnectTarget) -> Self {
+        Self {
+            to: to.into(),
+            connect,
+            from_number: None,
+            record: None,
+            max_duration_secs: None,
+            consent: None,
+            metadata: None,
+        }
+    }
+
+    /// Sets the number to call from.
+    pub fn from_number(mut self, from_number: impl Into<String>) -> Self {
+        self.from_number = Some(from_number.into());
+        self
+    }
+
+    /// Records the call, or not.
+    pub fn record(mut self, record: bool) -> Self {
+        self.record = Some(record);
+        self
+    }
+
+    /// Sets the longest the call may run once answered (60-3600 seconds).
+    pub fn max_duration_secs(mut self, secs: u32) -> Self {
+        self.max_duration_secs = Some(secs);
+        self
+    }
+
+    /// Attaches a consent attestation.
+    pub fn consent(mut self, consent: CallConsent) -> Self {
+        self.consent = Some(consent);
+        self
+    }
+
+    /// Replaces the metadata.
+    pub fn metadata(mut self, metadata: HashMap<String, String>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Adds one metadata pair.
+    pub fn metadata_entry(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata
+            .get_or_insert_with(HashMap::new)
+            .insert(key.into(), value.into());
+        self
+    }
+}
+
+/// Request to schedule a call that rings your phone first, at a time you
+/// choose.
+///
+/// Construct with [`ScheduleCallRequest::new`] and the builder methods.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ScheduleCallRequest {
+    /// Number to call, E.164 (US or Canada).
+    pub to: String,
+    /// Your own phone, rung first at `scheduled_at`; must be
+    /// [`CallConnectTarget::phone`].
+    pub connect: CallConnectTarget,
+    /// When to ring your phone (ISO 8601 with a time zone), 2 minutes to 30
+    /// days ahead. Both numbers must be inside calling hours then.
+    pub scheduled_at: String,
+    /// Text your phone a reminder from the `from` number when it doesn't
+    /// pick up at the scheduled time; `None` leaves it off. Sent only when
+    /// that number can text yours, and charged like any SMS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remind_by_sms: Option<bool>,
+    /// A local voice-enabled number in your workspace to call from.
+    #[serde(rename = "from", skip_serializing_if = "Option::is_none")]
+    pub from_number: Option<String>,
+    /// Record the call, or not; `None` uses the workspace setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<bool>,
+    /// Longest the call may run once answered, 60-3600 seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u32>,
+    /// Optional consent attestation, stored with the call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent: Option<CallConsent>,
+    /// Up to 20 string pairs stored on the call, as on [`CreateCallRequest`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<HashMap<String, String>>,
+}
+
+impl ScheduleCallRequest {
+    /// Creates a request to call `to` at `scheduled_at`, ringing `connect`
+    /// (a [`CallConnectTarget::phone`]) first.
+    pub fn new(
+        to: impl Into<String>,
+        connect: CallConnectTarget,
+        scheduled_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            to: to.into(),
+            connect,
+            scheduled_at: scheduled_at.into(),
+            remind_by_sms: None,
+            from_number: None,
+            record: None,
+            max_duration_secs: None,
+            consent: None,
+            metadata: None,
+        }
+    }
+
+    /// Texts your phone a reminder when it doesn't pick up, or not.
+    pub fn remind_by_sms(mut self, remind: bool) -> Self {
+        self.remind_by_sms = Some(remind);
+        self
+    }
+
+    /// Sets the number to call from.
+    pub fn from_number(mut self, from_number: impl Into<String>) -> Self {
+        self.from_number = Some(from_number.into());
+        self
+    }
+
+    /// Records the call, or not.
+    pub fn record(mut self, record: bool) -> Self {
+        self.record = Some(record);
+        self
+    }
+
+    /// Sets the longest the call may run once answered (60-3600 seconds).
+    pub fn max_duration_secs(mut self, secs: u32) -> Self {
+        self.max_duration_secs = Some(secs);
+        self
+    }
+
+    /// Attaches a consent attestation.
+    pub fn consent(mut self, consent: CallConsent) -> Self {
+        self.consent = Some(consent);
+        self
+    }
+
+    /// Replaces the metadata.
+    pub fn metadata(mut self, metadata: HashMap<String, String>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Adds one metadata pair.
+    pub fn metadata_entry(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata
+            .get_or_insert_with(HashMap::new)
+            .insert(key.into(), value.into());
         self
     }
 }
@@ -1012,6 +1470,235 @@ impl<'a> CallsResource<'a> {
         Ok(response.json().await?)
     }
 
+    /// Places a call that a person takes instead of an AI agent. Requires
+    /// the `calls:write` scope, a live API key and click-to-call switched
+    /// on for the workspace (404 `human_calls_not_enabled`,
+    /// [`Error::NotFound`], until it is).
+    ///
+    /// With [`CallConnectTarget::browser`] the call comes back with
+    /// [`HumanCall::join`], a ten-minute token for the Sendly calling client
+    /// in your own web app. With [`CallConnectTarget::phone`] Sendly rings
+    /// that phone first and dials `to` once it picks up. The same calling
+    /// hours (8am to 9pm in the recipient's local time, 422
+    /// `outside_calling_hours`), do-not-call list (409 `do_not_call`),
+    /// lines and daily minutes apply as for any call, and it is charged at
+    /// the phone call rate.
+    /// Ringing your phone first uses two lines, so that call costs twice
+    /// the rate from the moment the lead answers, and counts as two lines
+    /// and twice its minutes toward the daily limit.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use sendly::{CallConnectTarget, ClickToCallRequest, Sendly};
+    ///
+    /// # async fn example() -> sendly::Result<()> {
+    /// let client = Sendly::new("sk_live_v1_xxx");
+    ///
+    /// let call = client
+    ///     .calls()
+    ///     .click_to_call(
+    ///         ClickToCallRequest::new("+15555550123", CallConnectTarget::browser().name("Dana"))
+    ///             .metadata_entry("leadId", "lead_8812"),
+    ///     )
+    ///     .await?;
+    /// if let Some(join) = &call.join {
+    ///     println!("{} until {}", join.url, join.expires_at);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn click_to_call(&self, request: ClickToCallRequest) -> Result<HumanCall> {
+        self.click_to_call_with_options(request, IdempotentRequestOptions::new())
+            .await
+    }
+
+    /// [`click_to_call`](Self::click_to_call) with per-call options (e.g.
+    /// your own idempotency key).
+    pub async fn click_to_call_with_options(
+        &self,
+        request: ClickToCallRequest,
+        options: IdempotentRequestOptions,
+    ) -> Result<HumanCall> {
+        if request.to.trim().is_empty() {
+            return Err(Error::validation("to is required"));
+        }
+        match request.connect.connect_type {
+            CallConnectType::Browser => {}
+            CallConnectType::Phone => {
+                if !matches!(request.connect.number.as_deref(), Some(n) if !n.trim().is_empty()) {
+                    return Err(Error::validation(
+                        "connect number is required for a phone connect",
+                    ));
+                }
+            }
+            CallConnectType::Unknown => {
+                return Err(Error::validation("connect type must be browser or phone"));
+            }
+        }
+
+        let response = self
+            .client
+            .post_with_idempotency("/calls", &request, options.idempotency_key.as_deref(), true)
+            .await?;
+        Ok(response.json().await?)
+    }
+
+    /// Schedules a call that rings your phone first, then dials `to` once
+    /// you pick up, at `scheduled_at`. Requires the `calls:write` scope, a
+    /// live API key and click-to-call switched on for the workspace (404
+    /// `human_calls_not_enabled`, [`Error::NotFound`], until it is).
+    ///
+    /// `scheduled_at` is 2 minutes to 30 days ahead (400 `invalid_request`
+    /// otherwise), and both numbers must be inside calling hours (8am to
+    /// 9pm local) then (422 `outside_calling_hours`). The call comes back
+    /// with [`CallStatus::Scheduled`], `scheduled_at` set and no `join`;
+    /// nothing is dialled until then. At that time every check runs again
+    /// (calling hours, do-not-call list, credits, lines and daily minutes);
+    /// one that fails ends the call `Failed` or `Cancelled` with a
+    /// `hangup_class` naming it, and it is not retried. It is also cancelled
+    /// if by then the account is suspended, the key that scheduled it was
+    /// revoked, its creator left the workspace, or that creator or key lost
+    /// permission to place calls. Like any call that rings
+    /// your phone first, it uses two lines and costs twice the phone call
+    /// rate from the moment `to` answers.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use sendly::{CallConnectTarget, ScheduleCallRequest, Sendly};
+    ///
+    /// # async fn example() -> sendly::Result<()> {
+    /// let client = Sendly::new("sk_live_v1_xxx");
+    ///
+    /// let call = client
+    ///     .calls()
+    ///     .schedule(
+    ///         ScheduleCallRequest::new(
+    ///             "+15555550123",
+    ///             CallConnectTarget::phone("+15555550142"),
+    ///             "2026-12-02T15:00:00Z",
+    ///         )
+    ///         .remind_by_sms(true),
+    ///     )
+    ///     .await?;
+    /// println!("{} {:?}", call.status, call.scheduled_at); // scheduled
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn schedule(&self, request: ScheduleCallRequest) -> Result<HumanCall> {
+        self.schedule_with_options(request, IdempotentRequestOptions::new())
+            .await
+    }
+
+    /// [`schedule`](Self::schedule) with per-call options (e.g. your own
+    /// idempotency key).
+    pub async fn schedule_with_options(
+        &self,
+        request: ScheduleCallRequest,
+        options: IdempotentRequestOptions,
+    ) -> Result<HumanCall> {
+        if request.to.trim().is_empty() {
+            return Err(Error::validation("to is required"));
+        }
+        if request.connect.connect_type != CallConnectType::Phone
+            || !matches!(request.connect.number.as_deref(), Some(n) if !n.trim().is_empty())
+        {
+            return Err(Error::validation(
+                "connect must be a phone connect with a number for a scheduled call",
+            ));
+        }
+        if request.scheduled_at.trim().is_empty() {
+            return Err(Error::validation("scheduled_at is required"));
+        }
+
+        let response = self
+            .client
+            .post_with_idempotency("/calls", &request, options.idempotency_key.as_deref(), true)
+            .await?;
+        Ok(response.json().await?)
+    }
+
+    /// Cancels a scheduled call before it rings. It becomes `Cancelled`
+    /// with `hangup_class` `"schedule_cancelled"`; cancelling it again
+    /// returns it as it is. Answers 404 `call_not_found`
+    /// ([`Error::NotFound`]) or 409 `call_not_scheduled` ([`Error::Api`])
+    /// once the call has rung or ended. Requires the `calls:write` scope
+    /// and a live API key.
+    pub async fn cancel(&self, id: &str) -> Result<Call> {
+        self.cancel_with_options(id, IdempotentRequestOptions::new())
+            .await
+    }
+
+    /// [`cancel`](Self::cancel) with per-call options (e.g. your own
+    /// idempotency key).
+    pub async fn cancel_with_options(
+        &self,
+        id: &str,
+        options: IdempotentRequestOptions,
+    ) -> Result<Call> {
+        let path = format!("/calls/{}/cancel", encode_call_id(id)?);
+        let response = self
+            .client
+            .post_with_idempotency(
+                &path,
+                &serde_json::json!({}),
+                options.idempotency_key.as_deref(),
+                true,
+            )
+            .await?;
+        Ok(response.json().await?)
+    }
+
+    /// Moves a scheduled call to `scheduled_at` (ISO 8601 with a time zone,
+    /// 2 minutes to 30 days ahead) while it is still `Scheduled`. Answers
+    /// 409 `call_not_scheduled` once the call has rung or ended and 422
+    /// `outside_calling_hours` when either number is outside calling hours
+    /// at the new time. Requires the `calls:write` scope and a live API key.
+    pub async fn reschedule(&self, id: &str, scheduled_at: &str) -> Result<Call> {
+        self.reschedule_with_options(id, scheduled_at, IdempotentRequestOptions::new())
+            .await
+    }
+
+    /// [`reschedule`](Self::reschedule) with per-call options (e.g. your
+    /// own idempotency key).
+    pub async fn reschedule_with_options(
+        &self,
+        id: &str,
+        scheduled_at: &str,
+        options: IdempotentRequestOptions,
+    ) -> Result<Call> {
+        let path = format!("/calls/{}", encode_call_id(id)?);
+        if scheduled_at.trim().is_empty() {
+            return Err(Error::validation("scheduled_at is required"));
+        }
+        let response = self
+            .client
+            .patch_with_idempotency(
+                &path,
+                &serde_json::json!({ "scheduledAt": scheduled_at }),
+                options.idempotency_key.as_deref(),
+                true,
+            )
+            .await?;
+        Ok(response.json().await?)
+    }
+
+    /// Gets a new join token for a call placed with
+    /// [`CallConnectTarget::browser`], for a browser that didn't join before
+    /// its token expired. Once a browser has joined, leaving ends the call. Each token lets one browser join this call only
+    /// and stops working after ten minutes. Answers 409
+    /// `call_not_joinable` or `call_ended` ([`Error::Api`]) otherwise.
+    /// Requires the `calls:write` scope and a live API key.
+    pub async fn join_token(&self, id: &str) -> Result<HumanCall> {
+        let path = format!("/calls/{}/token", encode_call_id(id)?);
+        let response = self
+            .client
+            .post_with_idempotency(&path, &serde_json::json!({}), None, false)
+            .await?;
+        Ok(response.json().await?)
+    }
+
     /// Lists calls, newest first. Requires the `calls:read` scope.
     ///
     /// Live calls are reconciled before they are returned, so a ring past
@@ -1221,6 +1908,32 @@ impl<'a> CallsResource<'a> {
     /// ```
     pub async fn recording(&self, id: &str) -> Result<CallRecording> {
         let path = format!("/calls/{}/recording", encode_call_id(id)?);
+        let response = self.client.get(&path, &[]).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Fetches a call's AI notes (preview).
+    ///
+    /// Notes are written shortly after an answered agent call ends, once
+    /// call summaries are on (see [`crate::VoiceCallSummariesResource`]).
+    /// Until the preview is on, this returns [`Error::NotFound`] with code
+    /// `call_summaries_not_enabled`. Needs the `calls:read` scope.
+    ///
+    /// ```rust,no_run
+    /// use sendly::Sendly;
+    ///
+    /// # async fn example() -> sendly::Result<()> {
+    /// let client = Sendly::new("sk_live_v1_xxx");
+    ///
+    /// let notes = client.calls().summary("6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f").await?;
+    /// if notes.status == "ready" {
+    ///     println!("{}", notes.summary.unwrap_or_default());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn summary(&self, id: &str) -> Result<CallSummary> {
+        let path = format!("/calls/{}/summary", encode_call_id(id)?);
         let response = self.client.get(&path, &[]).await?;
         Ok(response.json().await?)
     }

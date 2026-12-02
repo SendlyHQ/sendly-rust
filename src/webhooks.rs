@@ -156,6 +156,20 @@ pub enum WebhookEventType {
     CallCompleted,
     #[serde(rename = "call.recording.ready")]
     CallRecordingReady,
+    #[serde(rename = "call.scheduled")]
+    CallScheduled,
+    #[serde(rename = "call.schedule_cancelled")]
+    CallScheduleCancelled,
+    #[serde(rename = "call.forwarded")]
+    CallForwarded,
+    #[serde(rename = "call.missed")]
+    CallMissed,
+    #[serde(rename = "call.voicemail")]
+    CallVoicemail,
+    #[serde(rename = "call.summarized")]
+    CallSummarized,
+    #[serde(rename = "call.transferred")]
+    CallTransferred,
     #[serde(rename = "short_code.action_required")]
     ShortCodeActionRequired,
     #[serde(rename = "short_code.rejected")]
@@ -586,6 +600,11 @@ mod tests {
         assert_eq!(wa, WebhookEventType::WhatsappTemplatePaused);
         let call: WebhookEventType = serde_json::from_str("\"call.recording.ready\"").unwrap();
         assert_eq!(call, WebhookEventType::CallRecordingReady);
+        let scheduled: WebhookEventType = serde_json::from_str("\"call.scheduled\"").unwrap();
+        assert_eq!(scheduled, WebhookEventType::CallScheduled);
+        let cancelled: WebhookEventType =
+            serde_json::from_str("\"call.schedule_cancelled\"").unwrap();
+        assert_eq!(cancelled, WebhookEventType::CallScheduleCancelled);
     }
 
     #[test]

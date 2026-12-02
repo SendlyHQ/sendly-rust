@@ -620,6 +620,11 @@ impl<'a> EnterpriseResource<'a> {
         EnterpriseCreditsResource::new(self.client)
     }
 
+    /// Add an agent in one request (preview).
+    pub fn agents(&self) -> crate::enterprise_agents::EnterpriseAgentsResource<'a> {
+        crate::enterprise_agents::EnterpriseAgentsResource::new(self.client)
+    }
+
     pub async fn get_account(&self) -> Result<EnterpriseAccount> {
         let response = self.client.get("/enterprise/account", &[]).await?;
         Ok(response.json().await?)

@@ -4,10 +4,11 @@ use common::{create_test_client, setup_mock_server, TEST_API_KEY};
 use regex::Regex;
 use sendly::webhooks::Webhooks;
 use sendly::{
-    CallBilling, CallConsent, CallConsentType, CallDirection, CallHandledBy, CallKind,
-    CallRecordingStatus, CallStatus, CallTranscriptSpeaker, CallTransferFailureReason,
-    CallTransferStatus, CreateCallRequest, Error, IdempotentRequestOptions, ListCallsOptions,
-    TransferCallRequest, VoiceAgentKind,
+    CallBilling, CallConnectTarget, CallConnectType, CallConsent, CallConsentType, CallDirection,
+    CallHandledBy, CallKind, CallRecordingStatus, CallStatus, CallTranscriptSpeaker,
+    CallTransferFailureReason, CallTransferStatus, ClickToCallRequest, CreateCallRequest, Error,
+    IdempotentRequestOptions, ListCallsOptions, ScheduleCallRequest, TransferCallRequest,
+    VoiceAgentKind,
 };
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, header, header_exists, method, path, query_param};
@@ -60,6 +61,567 @@ async fn idempotency_key_of_request(mock_server: &MockServer, index: usize) -> O
 
 fn consent() -> CallConsent {
     CallConsent::new(CallConsentType::PriorExpress, "2026-11-02T15:04:05Z")
+}
+
+fn human_call_json(phone: bool) -> Value {
+    let mut call = call_json("ringing");
+    let obj = call.as_object_mut().unwrap();
+    obj.insert("handledBy".into(), json!("dashboard"));
+    obj.insert("agentId".into(), Value::Null);
+    obj.insert("callerName".into(), json!("Dana"));
+    if phone {
+        obj.insert(
+            "connect".into(),
+            json!({ "type": "phone", "number": "+15555550142", "answeredAt": null }),
+        );
+        obj.insert("join".into(), Value::Null);
+    } else {
+        obj.insert(
+            "connect".into(),
+            json!({ "type": "browser", "number": null, "answeredAt": null }),
+        );
+        obj.insert(
+            "join".into(),
+            json!({
+                "token": "join-token-placeholder",
+                "url": "wss://voice.example.com",
+                "expiresAt": "2026-09-12T14:13:11.000Z"
+            }),
+        );
+    }
+    call
+}
+
+// ==================== click_to_call() Tests ====================
+
+#[tokio::test]
+async fn test_click_to_call_browser_returns_join_token() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/calls"))
+        .and(header_exists("Idempotency-Key"))
+        .and(body_json(json!({
+            "to": "+15555550123",
+            "connect": { "type": "browser", "name": "Dana" },
+            "metadata": { "leadId": "lead_8812" }
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(human_call_json(false)))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let call = client
+        .calls()
+        .click_to_call(
+            ClickToCallRequest::new("+15555550123", CallConnectTarget::browser().name("Dana"))
+                .metadata_entry("leadId", "lead_8812"),
+        )
+        .await
+        .expect("click_to_call should succeed");
+
+    assert_eq!(call.id, CALL_ID);
+    assert_eq!(call.handled_by, CallHandledBy::Dashboard);
+    let join = call.join.as_ref().expect("join");
+    assert_eq!(join.token, "join-token-placeholder");
+    assert_eq!(join.url, "wss://voice.example.com");
+    assert_eq!(join.expires_at, "2026-09-12T14:13:11.000Z");
+    let connect = call.connect.as_ref().expect("connect");
+    assert_eq!(connect.connect_type, CallConnectType::Browser);
+    assert_eq!(connect.number, None);
+}
+
+#[tokio::test]
+async fn test_click_to_call_phone_sends_every_option() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/calls"))
+        .and(header("Idempotency-Key", "ctc-1"))
+        .and(body_json(json!({
+            "to": "+15555550123",
+            "connect": { "type": "phone", "number": "+15555550142" },
+            "from": "+15555550188",
+            "record": true,
+            "maxDurationSecs": 900,
+            "consent": { "type": "prior_express", "capturedAt": "2026-11-02T15:04:05Z" }
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(human_call_json(true)))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let call = client
+        .calls()
+        .click_to_call_with_options(
+            ClickToCallRequest::new("+15555550123", CallConnectTarget::phone("+15555550142"))
+                .from_number("+15555550188")
+                .record(true)
+                .max_duration_secs(900)
+                .consent(consent()),
+            IdempotentRequestOptions::new().idempotency_key("ctc-1"),
+        )
+        .await
+        .expect("click_to_call should succeed");
+
+    assert!(call.join.is_none());
+    let connect = call.connect.as_ref().expect("connect");
+    assert_eq!(connect.connect_type, CallConnectType::Phone);
+    assert_eq!(connect.number.as_deref(), Some("+15555550142"));
+}
+
+#[tokio::test]
+async fn test_click_to_call_validates_before_sending() {
+    let mock_server = setup_mock_server().await;
+    let client = create_test_client(&mock_server.uri());
+
+    let missing_to = client
+        .calls()
+        .click_to_call(ClickToCallRequest::new(" ", CallConnectTarget::browser()))
+        .await;
+    assert!(matches!(missing_to, Err(Error::Validation { .. })));
+
+    let missing_number = client
+        .calls()
+        .click_to_call(ClickToCallRequest::new(
+            "+15555550123",
+            CallConnectTarget::phone(""),
+        ))
+        .await;
+    assert!(matches!(missing_number, Err(Error::Validation { .. })));
+
+    let missing_id = client.calls().join_token("").await;
+    assert!(matches!(missing_id, Err(Error::Validation { .. })));
+
+    let requests = mock_server.received_requests().await.unwrap();
+    assert!(requests.is_empty(), "no request should reach the server");
+}
+
+#[tokio::test]
+async fn test_click_to_call_not_enabled_maps_to_not_found() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/calls"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": "human_calls_not_enabled",
+            "message": "Calls you take yourself over the API aren't enabled for this workspace yet."
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let result = client
+        .calls()
+        .click_to_call(ClickToCallRequest::new(
+            "+15555550123",
+            CallConnectTarget::browser(),
+        ))
+        .await;
+
+    match result.unwrap_err() {
+        Error::NotFound { code, .. } => {
+            assert_eq!(code.as_deref(), Some("human_calls_not_enabled"))
+        }
+        other => panic!("expected NotFound, got {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn test_join_token_posts_to_token_path() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/calls/{}/token", CALL_ID)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(human_call_json(false)))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let call = client
+        .calls()
+        .join_token(CALL_ID)
+        .await
+        .expect("join_token");
+
+    assert_eq!(
+        call.join.as_ref().map(|j| j.token.as_str()),
+        Some("join-token-placeholder")
+    );
+}
+
+#[tokio::test]
+async fn test_join_token_call_not_joinable_surfaces_code() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/calls/{}/token", CALL_ID)))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "call_not_joinable",
+            "message": "Only calls placed with connect type browser can be joined from a browser."
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    match client.calls().join_token(CALL_ID).await.unwrap_err() {
+        Error::Api {
+            status_code, code, ..
+        } => {
+            assert_eq!(status_code, 409);
+            assert_eq!(code.as_deref(), Some("call_not_joinable"));
+        }
+        other => panic!("expected Api, got {:?}", other),
+    }
+}
+
+fn scheduled_call_json(status: &str, scheduled_at: &str) -> Value {
+    let mut call = human_call_json(true);
+    let obj = call.as_object_mut().unwrap();
+    obj.insert("status".into(), json!(status));
+    obj.insert("scheduledAt".into(), json!(scheduled_at));
+    if status == "cancelled" {
+        obj.insert("hangupClass".into(), json!("schedule_cancelled"));
+    }
+    call
+}
+
+// ==================== schedule() / cancel() / reschedule() Tests ====================
+
+#[tokio::test]
+async fn test_schedule_sends_the_time_and_returns_a_scheduled_call() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/calls"))
+        .and(header("Idempotency-Key", "sched-1"))
+        .and(body_json(json!({
+            "to": "+15555550123",
+            "connect": { "type": "phone", "number": "+15555550142", "name": "Dana" },
+            "scheduledAt": "2026-12-02T15:00:00Z",
+            "remindBySms": true,
+            "from": "+15555550188",
+            "record": false,
+            "maxDurationSecs": 900,
+            "consent": { "type": "prior_express", "capturedAt": "2026-11-02T15:04:05Z" },
+            "metadata": { "leadId": "lead_8812" }
+        })))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(scheduled_call_json("scheduled", "2026-12-02T15:00:00.000Z")),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let call = client
+        .calls()
+        .schedule_with_options(
+            ScheduleCallRequest::new(
+                "+15555550123",
+                CallConnectTarget::phone("+15555550142").name("Dana"),
+                "2026-12-02T15:00:00Z",
+            )
+            .remind_by_sms(true)
+            .from_number("+15555550188")
+            .record(false)
+            .max_duration_secs(900)
+            .consent(consent())
+            .metadata_entry("leadId", "lead_8812"),
+            IdempotentRequestOptions::new().idempotency_key("sched-1"),
+        )
+        .await
+        .expect("schedule should succeed");
+
+    assert_eq!(call.status, CallStatus::Scheduled);
+    assert_eq!(call.status.as_str(), "scheduled");
+    assert!(!call.is_live());
+    assert!(!call.is_ended());
+    assert_eq!(
+        call.scheduled_at.as_deref(),
+        Some("2026-12-02T15:00:00.000Z")
+    );
+    assert!(call.join.is_none());
+}
+
+#[tokio::test]
+async fn test_schedule_leaves_out_options_not_given_and_auto_keys() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/calls"))
+        .and(body_json(json!({
+            "to": "+15555550123",
+            "connect": { "type": "phone", "number": "+15555550142" },
+            "scheduledAt": "2026-12-02T15:00:00Z"
+        })))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(scheduled_call_json("scheduled", "2026-12-02T15:00:00.000Z")),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    client
+        .calls()
+        .schedule(ScheduleCallRequest::new(
+            "+15555550123",
+            CallConnectTarget::phone("+15555550142"),
+            "2026-12-02T15:00:00Z",
+        ))
+        .await
+        .expect("schedule should succeed");
+
+    let key = idempotency_key_of_request(&mock_server, 0)
+        .await
+        .expect("an auto idempotency key");
+    assert!(Regex::new(AUTO_KEY_PATTERN).unwrap().is_match(&key));
+}
+
+#[tokio::test]
+async fn test_schedule_validates_before_sending() {
+    let mock_server = setup_mock_server().await;
+    let client = create_test_client(&mock_server.uri());
+
+    for request in [
+        ScheduleCallRequest::new(
+            " ",
+            CallConnectTarget::phone("+15555550142"),
+            "2026-12-02T15:00:00Z",
+        ),
+        ScheduleCallRequest::new(
+            "+15555550123",
+            CallConnectTarget::browser(),
+            "2026-12-02T15:00:00Z",
+        ),
+        ScheduleCallRequest::new(
+            "+15555550123",
+            CallConnectTarget::phone(""),
+            "2026-12-02T15:00:00Z",
+        ),
+        ScheduleCallRequest::new("+15555550123", CallConnectTarget::phone("+15555550142"), ""),
+    ] {
+        let result = client.calls().schedule(request).await;
+        assert!(matches!(result, Err(Error::Validation { .. })));
+    }
+
+    assert!(matches!(
+        client.calls().cancel("").await,
+        Err(Error::Validation { .. })
+    ));
+    assert!(matches!(
+        client.calls().reschedule("", "2026-12-03T16:30:00Z").await,
+        Err(Error::Validation { .. })
+    ));
+    assert!(matches!(
+        client.calls().reschedule(CALL_ID, " ").await,
+        Err(Error::Validation { .. })
+    ));
+
+    let requests = mock_server.received_requests().await.unwrap();
+    assert!(requests.is_empty(), "no request should reach the server");
+}
+
+#[tokio::test]
+async fn test_schedule_outside_calling_hours_surfaces_code() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/calls"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "error": "outside_calling_hours",
+            "message": "Calls can only be placed between 8am and 9pm local time.",
+            "retryAt": "2026-12-02T14:00:00.000Z"
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let err = client
+        .calls()
+        .schedule(ScheduleCallRequest::new(
+            "+15555550123",
+            CallConnectTarget::phone("+15555550142"),
+            "2026-12-02T05:00:00Z",
+        ))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), Some("outside_calling_hours"));
+}
+
+#[tokio::test]
+async fn test_cancel_posts_to_cancel_path() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/calls/{}/cancel", CALL_ID)))
+        .and(header("Idempotency-Key", "cancel-1"))
+        .and(body_json(json!({})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(scheduled_call_json("cancelled", "2026-12-02T15:00:00.000Z")),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let call = client
+        .calls()
+        .cancel_with_options(
+            CALL_ID,
+            IdempotentRequestOptions::new().idempotency_key("cancel-1"),
+        )
+        .await
+        .expect("cancel");
+
+    assert_eq!(call.status, CallStatus::Cancelled);
+    assert_eq!(call.hangup_class.as_deref(), Some("schedule_cancelled"));
+    assert_eq!(
+        call.scheduled_at.as_deref(),
+        Some("2026-12-02T15:00:00.000Z")
+    );
+}
+
+#[tokio::test]
+async fn test_cancel_auto_keys_and_surfaces_call_not_scheduled() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/calls/{}/cancel", CALL_ID)))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "call_not_scheduled",
+            "message": "This call is not scheduled."
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    match client.calls().cancel(CALL_ID).await.unwrap_err() {
+        Error::Api {
+            status_code, code, ..
+        } => {
+            assert_eq!(status_code, 409);
+            assert_eq!(code.as_deref(), Some("call_not_scheduled"));
+        }
+        other => panic!("expected Api, got {:?}", other),
+    }
+
+    let key = idempotency_key_of_request(&mock_server, 0)
+        .await
+        .expect("an auto idempotency key");
+    assert!(Regex::new(AUTO_KEY_PATTERN).unwrap().is_match(&key));
+    assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_reschedule_patches_only_the_time() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("/calls/{}", CALL_ID)))
+        .and(body_json(json!({ "scheduledAt": "2026-12-03T16:30:00Z" })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(scheduled_call_json("scheduled", "2026-12-03T16:30:00.000Z")),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let call = client
+        .calls()
+        .reschedule(CALL_ID, "2026-12-03T16:30:00Z")
+        .await
+        .expect("reschedule");
+
+    assert_eq!(call.status, CallStatus::Scheduled);
+    assert_eq!(
+        call.scheduled_at.as_deref(),
+        Some("2026-12-03T16:30:00.000Z")
+    );
+}
+
+#[tokio::test]
+async fn test_reschedule_with_options_sends_the_key_and_surfaces_call_not_scheduled() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("/calls/{}", CALL_ID)))
+        .and(header("Idempotency-Key", "resched-1"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "call_not_scheduled",
+            "message": "This call is not scheduled."
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let err = client
+        .calls()
+        .reschedule_with_options(
+            CALL_ID,
+            "2026-12-03T16:30:00Z",
+            IdempotentRequestOptions::new().idempotency_key("resched-1"),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), Some("call_not_scheduled"));
+}
+
+#[tokio::test]
+async fn test_list_filters_scheduled_calls() {
+    let mock_server = setup_mock_server().await;
+    Mock::given(method("GET"))
+        .and(path("/calls"))
+        .and(query_param("status", "scheduled"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [scheduled_call_json("scheduled", "2026-12-02T15:00:00.000Z")],
+            "pagination": { "total": 1, "limit": 50, "offset": 0, "hasMore": false }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let client = create_test_client(&mock_server.uri());
+    let page = client
+        .calls()
+        .list(Some(ListCallsOptions::new().status(CallStatus::Scheduled)))
+        .await
+        .expect("list");
+
+    assert_eq!(page.data[0].status, CallStatus::Scheduled);
+    assert_eq!(
+        page.data[0].scheduled_at.as_deref(),
+        Some("2026-12-02T15:00:00.000Z")
+    );
+}
+
+#[tokio::test]
+async fn test_get_reads_a_scheduled_call_cancelled_at_its_time() {
+    for hangup_class in [
+        "outside_calling_hours",
+        "do_not_call",
+        "insufficient_credits",
+        "lines_busy",
+        "daily_call_limit",
+        "calls_not_enabled",
+        "account_suspended",
+        "key_revoked",
+        "member_removed",
+        "permission_removed",
+    ] {
+        let mock_server = setup_mock_server().await;
+        let mut body = scheduled_call_json("cancelled", "2026-12-02T15:00:00.000Z");
+        body.as_object_mut()
+            .unwrap()
+            .insert("hangupClass".into(), json!(hangup_class));
+        Mock::given(method("GET"))
+            .and(path(format!("/calls/{}", CALL_ID)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&mock_server)
+            .await;
+
+        let client = create_test_client(&mock_server.uri());
+        let call = client.calls().get(CALL_ID).await.expect("get");
+
+        assert_eq!(call.status, CallStatus::Cancelled);
+        assert!(call.is_ended());
+        assert_eq!(call.hangup_class.as_deref(), Some(hangup_class));
+        assert_eq!(
+            call.scheduled_at.as_deref(),
+            Some("2026-12-02T15:00:00.000Z")
+        );
+    }
 }
 
 // ==================== create() Tests ====================

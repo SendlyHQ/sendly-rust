@@ -41,6 +41,9 @@ pub enum VoiceMode {
     RingDashboard,
     /// An AI agent answers.
     Agent,
+    /// Calls ring the phone set with [`VoiceNumbersResource::set_forwarding`].
+    /// Set only through forwarding, not [`UpdateVoiceNumberRequest`].
+    Forward,
     /// A mode this SDK version doesn't know yet.
     #[serde(other)]
     Unknown,
@@ -53,6 +56,7 @@ impl VoiceMode {
             Self::None => "none",
             Self::RingDashboard => "ring_dashboard",
             Self::Agent => "agent",
+            Self::Forward => "forward",
             Self::Unknown => "unknown",
         }
     }
@@ -688,6 +692,169 @@ impl UpdateVoiceNumberRequest {
     }
 }
 
+/// The caller ID a forwarded call shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum VoiceForwardingCallerId {
+    /// The caller's number, where the carrier network allows it.
+    Caller,
+    /// Always the forwarding number.
+    Number,
+    /// A value this SDK version doesn't know yet.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Voicemail for a forwarded call nobody answered.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[non_exhaustive]
+pub struct VoiceForwardingVoicemail {
+    /// Whether a missed caller can leave a voicemail.
+    #[serde(default)]
+    pub enabled: bool,
+    /// What the caller hears first; `None` uses the default greeting.
+    #[serde(default)]
+    pub greeting: Option<String>,
+}
+
+/// The text sent to a caller nobody answered.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[non_exhaustive]
+pub struct VoiceForwardingMissedCallText {
+    /// Whether a missed caller gets a text from the number.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The text; `None` sends the default.
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// Where a number forwards its calls, and what happens when nobody answers.
+///
+/// Returned by [`VoiceNumbersResource::get_forwarding`] and
+/// [`VoiceNumbersResource::set_forwarding`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct VoiceForwarding {
+    /// The forwarding number's id.
+    pub number_id: String,
+    /// The forwarding number (E.164).
+    pub phone_number: String,
+    /// True while calls are forwarded ([`VoiceMode::Forward`]).
+    #[serde(default)]
+    pub active: bool,
+    /// The phone that rings (E.164).
+    pub forward_to: String,
+    /// Seconds it rings before the call counts as missed.
+    pub ring_timeout_secs: u32,
+    /// The caller ID the forwarded call shows.
+    pub caller_id: VoiceForwardingCallerId,
+    /// Voicemail settings.
+    #[serde(default)]
+    pub voicemail: VoiceForwardingVoicemail,
+    /// Missed-call text settings.
+    #[serde(default)]
+    pub missed_call_text: VoiceForwardingMissedCallText,
+    /// ISO 8601.
+    pub created_at: String,
+    /// ISO 8601.
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct ForwardingToggle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    greeting: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+}
+
+/// Request to forward a number's calls.
+///
+/// Construct with [`SetVoiceForwardingRequest::new`] and the builder
+/// methods. Anything not set takes its default: 25 seconds of ringing, the
+/// caller's number as caller ID, voicemail on and the missed-call text off.
+/// Settings are replaced as a whole on each save.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct SetVoiceForwardingRequest {
+    /// The US or Canadian phone to ring (E.164).
+    pub forward_to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ring_timeout_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_id: Option<VoiceForwardingCallerId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voicemail: Option<ForwardingToggle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missed_call_text: Option<ForwardingToggle>,
+}
+
+impl SetVoiceForwardingRequest {
+    /// Forwards calls to `forward_to`, a US or Canadian phone in E.164.
+    pub fn new(forward_to: impl Into<String>) -> Self {
+        Self {
+            forward_to: forward_to.into(),
+            ring_timeout_secs: None,
+            caller_id: None,
+            voicemail: None,
+            missed_call_text: None,
+        }
+    }
+
+    /// Seconds to ring, 10 to 60. Keep it shorter than the time the phone
+    /// takes to send calls to its own voicemail.
+    pub fn ring_timeout_secs(mut self, secs: u32) -> Self {
+        self.ring_timeout_secs = Some(secs);
+        self
+    }
+
+    /// The caller ID the forwarded call shows.
+    pub fn caller_id(mut self, caller_id: VoiceForwardingCallerId) -> Self {
+        self.caller_id = Some(caller_id);
+        self
+    }
+
+    /// Turns voicemail on or off for missed callers.
+    pub fn voicemail(mut self, enabled: bool) -> Self {
+        self.voicemail
+            .get_or_insert_with(ForwardingToggle::default)
+            .enabled = Some(enabled);
+        self
+    }
+
+    /// The voicemail greeting, up to 500 characters.
+    pub fn voicemail_greeting(mut self, greeting: impl Into<String>) -> Self {
+        self.voicemail
+            .get_or_insert_with(ForwardingToggle::default)
+            .greeting = Some(greeting.into());
+        self
+    }
+
+    /// Turns the missed-call text on or off. It is sent only when the
+    /// number may send SMS and the caller has not opted out, and costs
+    /// normal SMS credits.
+    pub fn missed_call_text(mut self, enabled: bool) -> Self {
+        self.missed_call_text
+            .get_or_insert_with(ForwardingToggle::default)
+            .enabled = Some(enabled);
+        self
+    }
+
+    /// The missed-call text, up to 320 characters.
+    pub fn missed_call_text_body(mut self, body: impl Into<String>) -> Self {
+        self.missed_call_text
+            .get_or_insert_with(ForwardingToggle::default)
+            .body = Some(body.into());
+        self
+    }
+}
+
 /// Request to register a number's emergency address.
 ///
 /// Construct with [`RegisterEmergencyAddressRequest::new`] and the builder
@@ -805,6 +972,137 @@ impl VoiceAgentToolsInput {
     }
 }
 
+/// How an agent hands a caller to a person (preview), from
+/// [`VoiceAgent::handover`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct VoiceAgentHandover {
+    /// Whether the agent may hand callers over.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The person's number (E.164).
+    #[serde(default)]
+    pub number: Option<String>,
+    /// When the agent should hand over, in your words.
+    #[serde(default)]
+    pub when_to_hand_over: String,
+}
+
+/// Handover settings to send on [`CreateVoiceAgentRequest::handover`] and
+/// [`UpdateVoiceAgentRequest::handover`] (preview).
+///
+/// The agent puts the caller on hold, rings the number, briefs the person
+/// and connects them once they press 1 or say yes. If nobody takes the call,
+/// the agent offers a call back or a text. Refused with 403
+/// `handover_not_enabled` until the preview is on for the workspace.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct VoiceAgentHandoverInput {
+    /// Whether the agent may hand callers over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// `Some(Some(number))` sets the number, `Some(None)` clears it (sent
+    /// as `null`), `None` leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<Option<String>>,
+    /// When the agent should hand over, up to 1000 characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when_to_hand_over: Option<String>,
+}
+
+impl VoiceAgentHandoverInput {
+    /// Creates empty handover settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Turns the handover on or off.
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = Some(enabled);
+        self
+    }
+
+    /// Sets the person's number (E.164).
+    pub fn number(mut self, number: impl Into<String>) -> Self {
+        self.number = Some(Some(number.into()));
+        self
+    }
+
+    /// Clears the person's number (sends `null`).
+    pub fn clear_number(mut self) -> Self {
+        self.number = Some(None);
+        self
+    }
+
+    /// Sets when the agent should hand over.
+    pub fn when_to_hand_over(mut self, when: impl Into<String>) -> Self {
+        self.when_to_hand_over = Some(when.into());
+        self
+    }
+}
+
+/// Whether Sendly writes AI notes after each answered call (preview), from
+/// [`VoiceCallSummariesResource`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct VoiceCallSummarySettings {
+    /// Always `"voice_call_summary_settings"`.
+    #[serde(default)]
+    pub object: String,
+    /// Whether notes are written.
+    pub enabled: bool,
+}
+
+#[derive(Serialize)]
+struct UpdateCallSummarySettingsBody {
+    enabled: bool,
+}
+
+/// The call summaries setting for the workspace (preview).
+///
+/// Until the preview is on, both methods return [`Error::NotFound`] with
+/// code `call_summaries_not_enabled`.
+///
+/// ```rust,no_run
+/// use sendly::Sendly;
+///
+/// # async fn example() -> sendly::Result<()> {
+/// let client = Sendly::new("sk_live_v1_xxx");
+///
+/// let settings = client.voice().call_summaries().update(true).await?;
+/// println!("{}", settings.enabled);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct VoiceCallSummariesResource<'a> {
+    client: &'a Sendly,
+}
+
+impl<'a> VoiceCallSummariesResource<'a> {
+    pub(crate) fn new(client: &'a Sendly) -> Self {
+        Self { client }
+    }
+
+    /// Reads the setting. Needs the `calls:read` scope.
+    pub async fn get(&self) -> Result<VoiceCallSummarySettings> {
+        let response = self.client.get("/voice/call-summaries", &[]).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Switches AI notes on or off. Writing them costs nothing. Needs a
+    /// live key with the `calls:write` scope and a role that can change
+    /// settings.
+    pub async fn update(&self, enabled: bool) -> Result<VoiceCallSummarySettings> {
+        let body = UpdateCallSummarySettingsBody { enabled };
+        let response = self.client.patch("/voice/call-summaries", &body).await?;
+        Ok(response.json().await?)
+    }
+}
+
 /// An AI agent that answers and places phone calls.
 ///
 /// Returned by [`VoiceAgentsResource::list`], [`VoiceAgentsResource::create`],
@@ -860,6 +1158,10 @@ pub struct VoiceAgent {
     /// What the agent may do on a call.
     #[serde(default)]
     pub tools: VoiceAgentTools,
+    /// How the agent hands callers to a person (preview); `None` until the
+    /// preview is on for the workspace.
+    #[serde(default)]
+    pub handover: Option<VoiceAgentHandover>,
     /// Whether the agent holds its own scoped sending key, so
     /// `tools.send_sms` can send.
     #[serde(default)]
@@ -930,6 +1232,9 @@ pub struct CreateVoiceAgentRequest {
     /// What the agent may do on a call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<VoiceAgentToolsInput>,
+    /// How the agent hands callers to a person (preview).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover: Option<VoiceAgentHandoverInput>,
     /// Who answers the agent's calls; the API defaults to
     /// [`VoiceAgentKind::Sendly`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -953,6 +1258,7 @@ impl CreateVoiceAgentRequest {
             tools: None,
             kind: None,
             connection: None,
+            handover: None,
         }
     }
 
@@ -989,6 +1295,12 @@ impl CreateVoiceAgentRequest {
     /// Sets what the agent may do on a call.
     pub fn tools(mut self, tools: VoiceAgentToolsInput) -> Self {
         self.tools = Some(tools);
+        self
+    }
+
+    /// Sets how the agent hands callers to a person (preview).
+    pub fn handover(mut self, handover: VoiceAgentHandoverInput) -> Self {
+        self.handover = Some(handover);
         self
     }
 
@@ -1037,6 +1349,11 @@ pub struct UpdateVoiceAgentRequest {
     /// Tool settings to change; tools you leave unset keep their values.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<VoiceAgentToolsInput>,
+    /// Handover settings to change (preview). `Some(Some(..))` merges the
+    /// fields you set, `Some(None)` removes the handover (sent as `null`),
+    /// `None` leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover: Option<Option<VoiceAgentHandoverInput>>,
     /// Switches who answers the agent's calls. Switching to one of your own
     /// needs `connection`; switching to [`VoiceAgentKind::Sendly`] removes
     /// the connection and the signing secret.
@@ -1117,6 +1434,18 @@ impl UpdateVoiceAgentRequest {
     /// Makes a new signing secret (sends `rotateSigningSecret: true`).
     pub fn rotate_signing_secret(mut self) -> Self {
         self.rotate_signing_secret = true;
+        self
+    }
+
+    /// Sets the handover settings to change (preview).
+    pub fn handover(mut self, handover: VoiceAgentHandoverInput) -> Self {
+        self.handover = Some(Some(handover));
+        self
+    }
+
+    /// Removes the agent's handover (sends `handover: null`).
+    pub fn clear_handover(mut self) -> Self {
+        self.handover = Some(None);
         self
     }
 }
@@ -1541,6 +1870,95 @@ impl<'a> VoiceNumbersResource<'a> {
         let response = self
             .client
             .post_with_idempotency(&path, &request, options.idempotency_key.as_deref(), true)
+            .await?;
+        Ok(response.json().await?)
+    }
+
+    /// Returns where a number forwards its calls. Requires the `calls:read`
+    /// scope and call forwarding switched on for the workspace (404
+    /// `forwarding_not_enabled` otherwise); a number with no forwarding
+    /// answers 404 `forwarding_not_found`.
+    pub async fn get_forwarding(&self, number: &str) -> Result<VoiceForwarding> {
+        let path = format!("/voice/numbers/{}/forwarding", encode_number(number)?);
+        let response = self.client.get(&path, &[]).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Forwards a number's calls to another phone, with voicemail and a
+    /// missed-call text for callers nobody answers. Saving turns forwarding
+    /// on: voice is switched on and the mode becomes [`VoiceMode::Forward`].
+    /// Requires the `calls:write` scope and a live API key. A `forward_to`
+    /// that is the number itself, another Sendly number, or not a US or
+    /// Canadian number answers 400 `invalid_forward_to`.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use sendly::{Sendly, SetVoiceForwardingRequest};
+    ///
+    /// # async fn example() -> sendly::Result<()> {
+    /// let client = Sendly::new("sk_live_v1_xxx");
+    ///
+    /// let fwd = client
+    ///     .voice()
+    ///     .numbers()
+    ///     .set_forwarding(
+    ///         "+15555550188",
+    ///         SetVoiceForwardingRequest::new("+15555550199")
+    ///             .ring_timeout_secs(20)
+    ///             .missed_call_text(true),
+    ///     )
+    ///     .await?;
+    /// println!("{}", fwd.active);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_forwarding(
+        &self,
+        number: &str,
+        request: SetVoiceForwardingRequest,
+    ) -> Result<VoiceForwarding> {
+        self.set_forwarding_with_options(number, request, IdempotentRequestOptions::new())
+            .await
+    }
+
+    /// [`set_forwarding`](Self::set_forwarding) with per-call options (e.g.
+    /// your own idempotency key).
+    pub async fn set_forwarding_with_options(
+        &self,
+        number: &str,
+        request: SetVoiceForwardingRequest,
+        options: IdempotentRequestOptions,
+    ) -> Result<VoiceForwarding> {
+        let path = format!("/voice/numbers/{}/forwarding", encode_number(number)?);
+        if request.forward_to.trim().is_empty() {
+            return Err(Error::validation("forward_to is required"));
+        }
+        let response = self
+            .client
+            .put_with_idempotency(&path, &request, options.idempotency_key.as_deref(), false)
+            .await?;
+        Ok(response.json().await?)
+    }
+
+    /// Stops forwarding a number's calls, removes its settings and returns
+    /// the number. A number that was forwarding goes back to ringing the
+    /// dashboard.
+    pub async fn delete_forwarding(&self, number: &str) -> Result<VoiceNumber> {
+        self.delete_forwarding_with_options(number, IdempotentRequestOptions::new())
+            .await
+    }
+
+    /// [`delete_forwarding`](Self::delete_forwarding) with per-call options.
+    pub async fn delete_forwarding_with_options(
+        &self,
+        number: &str,
+        options: IdempotentRequestOptions,
+    ) -> Result<VoiceNumber> {
+        let path = format!("/voice/numbers/{}/forwarding", encode_number(number)?);
+        let response = self
+            .client
+            .delete_with_idempotency(&path, options.idempotency_key.as_deref(), false)
             .await?;
         Ok(response.json().await?)
     }
@@ -1970,6 +2388,11 @@ impl<'a> VoiceResource<'a> {
     /// The voices an agent can speak with.
     pub fn voices(&self) -> VoicesResource<'a> {
         VoicesResource::new(self.client)
+    }
+
+    /// Whether Sendly writes AI notes after each answered call (preview).
+    pub fn call_summaries(&self) -> VoiceCallSummariesResource<'a> {
+        VoiceCallSummariesResource::new(self.client)
     }
 }
 

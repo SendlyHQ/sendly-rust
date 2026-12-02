@@ -22,7 +22,7 @@ Or add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-sendly = "9.1.0"
+sendly = "9.2.0"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -2048,7 +2048,7 @@ call.id                // String (uuid)
 call.kind              // CallKind: Pstn | Internal
 call.channel           // Option<CallChannel>: Phone | WhatsApp | Browser
 call.direction         // CallDirection: Inbound | Outbound
-call.status            // CallStatus: Ringing | Active | Completed | NoAnswer | Busy | Cancelled | Declined | Failed | Suspended
+call.status            // CallStatus: Scheduled | Ringing | Active | Completed | NoAnswer | Busy | Cancelled | Declined | Failed | Suspended
 call.handled_by        // CallHandledBy: Agent | Dashboard
 call.agent_id          // Option<String>
 call.from_number       // Option<String> (E.164; None on internal calls)
@@ -2068,6 +2068,8 @@ call.transfer          // Option<CallTransfer> { to, status: Pending | Completed
 call.recording_status  // Option<CallRecordingStatus>: Recording | Ready | Failed
 call.metadata          // HashMap<String, String>
 call.transcript        // Option<Vec<CallTranscriptLine>> (get() on agent calls only)
+call.connect           // Option<CallConnect> { connect_type: Browser | Phone, number, answered_at } (click-to-call only)
+call.scheduled_at      // Option<String> (ISO 8601; scheduled calls only)
 
 // Helper methods
 call.is_live()   // ringing or active
@@ -2087,6 +2089,95 @@ browser. The `call.started`, `call.completed` and `call.recording.ready`
 webhooks carry it too, at `event.object["channel"]` (decode it with
 `event.object_as()` into a struct with a `CallChannel` field). Inbound WhatsApp
 calls read `Phone` until WhatsApp calls are told apart on the inbound line.
+
+### Click-to-call
+
+Place a call that a person takes instead of an AI agent, for a CRM where an
+agent clicks a lead's number. Join it from your own web app, or have Sendly
+ring your phone first and dial the lead once you pick up. The same calling
+hours, do-not-call list, lines and daily minutes apply, consent is optional,
+and the call is charged at the phone call rate.
+Ringing your phone first uses two lines, so that call costs twice the rate from the moment the lead answers, and counts as two lines and twice its minutes toward the daily limit.
+It is switched on workspace by
+workspace; until then these methods return `Error::NotFound` with code
+`human_calls_not_enabled`.
+
+```rust
+use sendly::{CallConnectTarget, ClickToCallRequest};
+
+// Join from a browser: hand join.token and join.url to your calling client
+let call = client
+    .calls()
+    .click_to_call(
+        ClickToCallRequest::new("+15125550142", CallConnectTarget::browser().name("Dana"))
+            .metadata_entry("leadId", "lead_8812"),
+    )
+    .await?;
+if let Some(join) = &call.join {
+    println!("{}", join.expires_at); // ten minutes from now
+}
+
+// If the browser didn't join before the token expired, get a new one
+let rejoined = client.calls().join_token(&call.id).await?;
+
+// Or ring your own phone first; the lead rings once you pick up
+let bridged = client
+    .calls()
+    .click_to_call(ClickToCallRequest::new(
+        "+15125550142",
+        CallConnectTarget::phone("+15125550199"),
+    ))
+    .await?;
+```
+
+`HumanCall` derefs to `Call`, so every call field reads the same. `join_token`
+answers 409 `call_not_joinable` (not placed with `CallConnectTarget::browser`)
+or `call_ended` as `Error::Api`.
+
+### Schedule a call
+
+Have Sendly ring your phone at a time you choose, then dial the lead once you
+pick up. `scheduled_at` is an ISO 8601 time with a time zone, from 2 minutes to
+30 days ahead, and both numbers must be inside calling hours (8am to 9pm
+local) then. The call comes back as `CallStatus::Scheduled` and nothing is
+dialled until that time. Like any call that rings your phone first, it costs
+twice the phone call rate from the moment the lead answers.
+
+```rust
+use sendly::{CallConnectTarget, ScheduleCallRequest};
+
+let call = client
+    .calls()
+    .schedule(
+        ScheduleCallRequest::new(
+            "+15125550142",
+            CallConnectTarget::phone("+15125550199"),
+            "2026-12-02T15:00:00Z",
+        )
+        .remind_by_sms(true),
+    )
+    .await?;
+println!("{} {:?}", call.status, call.scheduled_at); // scheduled Some("2026-12-02T15:00:00.000Z")
+
+// Move it while it is still scheduled
+client.calls().reschedule(&call.id, "2026-12-03T16:30:00Z").await?;
+
+// Or call it off: Cancelled, hangup_class "schedule_cancelled"
+client.calls().cancel(&call.id).await?;
+```
+
+At the scheduled time every check runs again (calling hours, do-not-call list,
+credits, lines and daily minutes). One that fails ends the call `Failed` or
+`Cancelled` with a `hangup_class` naming it, such as `"outside_calling_hours"`
+or `"insufficient_credits"`, and it is not retried. The call is also cancelled
+if, by then, the API key that scheduled it was revoked, the person who
+scheduled it left the workspace or lost permission to place calls, or the
+account was suspended. With
+`remind_by_sms(true)`, Sendly texts your phone a reminder from the `from`
+number when you don't pick up (only when that number can text yours; charged
+like any SMS). `cancel` and `reschedule` answer 409 `call_not_scheduled` as
+`Error::Api` once the call has rung or ended. The `call.scheduled` and
+`call.schedule_cancelled` webhooks follow it.
 
 ### Configure voice
 
@@ -2244,6 +2335,92 @@ takes a number's id or its E.164 form (the SDK percent-encodes it), and
 `voice().agents().get(id)` and `voice().agents().list()` fetch one agent or all
 of them with their call stats.
 
+### Forward a number's calls
+
+Ring another US or Canadian phone, such as your mobile, when someone calls
+one of your numbers. When nobody answers within the ring time, the caller can
+leave a voicemail (recorded and transcribed onto the call) and get a text back
+from the number. Saving turns forwarding on straight away (voice on, mode
+`forward`) and replaces the settings as a whole, so anything you leave out goes
+back to its default: 25 seconds of ringing, the caller's number as caller ID
+where the carrier network allows it, voicemail on with a greeting that names
+your business, and no missed-call text. Removing forwarding puts the number
+back to ringing your team in the dashboard.
+
+The missed-call text goes out from the number only when it can send texts
+(toll-free verification or a 10DLC campaign) and the caller has not opted out;
+it costs normal SMS credits, and your business name is added in front unless
+the text already has it. Each forwarded minute costs the inbound rate plus the
+outbound rate. Reads need `calls:read`; saving and removing need a live key
+with `calls:write`. Call forwarding is switched on workspace by workspace;
+until it is on for yours these calls return 404 `forwarding_not_enabled`. A
+`forwardTo` that is the number itself, another of your Sendly numbers, or not
+a US or Canadian number returns 400 `invalid_forward_to`. Each call to a
+forwarding number carries `forwarding` (`to`, `outcome`, `voicemailTaken`,
+`missedCallText`) and sends the `call.forwarded`, `call.missed` and
+`call.voicemail` webhooks.
+
+```rust
+use sendly::SetVoiceForwardingRequest;
+
+let fwd = client
+    .voice()
+    .numbers()
+    .set_forwarding(
+        "+15125550123",
+        SetVoiceForwardingRequest::new("+15125550199")
+            .ring_timeout_secs(20)
+            .missed_call_text(true),
+    )
+    .await?;
+println!("{} {}", fwd.active, fwd.forward_to); // true +15125550199
+
+let current = client.voice().numbers().get_forwarding("+15125550123").await?;
+
+// Stop forwarding; returns the VoiceNumber, ringing the dashboard again
+let number = client.voice().numbers().delete_forwarding("+15125550123").await?;
+println!("{}", number.voice_mode.as_str()); // ring_dashboard
+```
+
+### Call notes and handover to a person (preview)
+
+Switch call summaries on and Sendly writes notes after each answered agent
+call: a summary, what the caller wanted, the outcome, next steps, sentiment
+and any follow-up time. Writing them costs nothing, and the `call.summarized`
+webhook fires when they are ready. Give an agent a handover and it can put
+the caller on hold, ring a person, brief them, and connect the call once they
+press 1 or say yes; if nobody takes it, the agent offers a call back or a
+text. A connected handover fires `call.transferred`.
+
+Both are in preview: until they are on for the workspace, the summary methods
+return `Error::NotFound` with code `call_summaries_not_enabled`, and sending
+a handover is refused with 403 `handover_not_enabled`.
+
+```rust
+use sendly::{UpdateVoiceAgentRequest, VoiceAgentHandoverInput};
+
+client.voice().call_summaries().update(true).await?;
+
+let notes = client.calls().summary(call_id).await?;
+if notes.status == "ready" {
+    println!("{} {}", notes.summary.unwrap_or_default(), notes.next_steps.join("; "));
+}
+
+client
+    .voice()
+    .agents()
+    .update(
+        agent_id,
+        UpdateVoiceAgentRequest::new().handover(
+            VoiceAgentHandoverInput::new()
+                .enabled(true)
+                .number("+15125550142")
+                .when_to_hand_over("The caller wants to cancel or asks about billing"),
+        ),
+    )
+    .await?;
+```
+
 ### Bring your own agent
 
 An agent's `kind` says who answers its calls: `VoiceAgentKind::Sendly` (the
@@ -2332,6 +2509,29 @@ let result = client
 `NotFound`, `Rejected`, `BadReply`, or `Unknown` for a value added later). A
 SIP server answering shows the address and credentials work, not which agent
 picks up.
+
+## Embed
+
+Show Sendly components (a conversation, an inbox, the verification status) inside your own app. Create a short-lived session on your server for each page view and put a URL from `urls` in an iframe. The token works for one workspace and the listed components until it expires, and never reveals your API key. Needs the `sms:read` and `sms:send` scopes.
+
+```rust
+use sendly::{CreateEmbedSessionRequest, EmbedComponent, EmbedThemeInput};
+
+let session = client
+    .embed()
+    .create_session(
+        CreateEmbedSessionRequest::new(vec![EmbedComponent::Conversation], ["https://crm.example.com"])
+            .contact_phone("+15555550123")
+            .expires_in_minutes(15)
+            .theme(EmbedThemeInput::new().accent_color("#2563eb").appearance("system").radius("md")),
+    )
+    .await?;
+
+let iframe_src = &session.urls["conversation"];
+println!("{} {}", session.expires_at, session.test_mode);
+```
+
+Components are `Conversation` (needs `contact_phone`), `Inbox`, `VerificationStatus` and `CallButton` (shown disabled until calling from an embed is available). Allowed origins take 1 to 5 https origins, scheme and host only. `expires_in_minutes` is 15 by default and 60 at most. `.read_only(true)` hides the composer. With an enterprise master key, `.workspace_id(..)` targets a workspace the enterprise owns. While embedded components are off for your account, the call fails with `Error::NotFound` and `err.code()` is `Some("embed_not_enabled")`.
 
 ## Error Handling
 
@@ -2532,6 +2732,54 @@ Three provisioning modes:
 `ProvisionWorkspaceRequest` has no builder method for the verification block —
 assign the public field directly (`request.verification = Some(...)`).
 `SubmitVerificationRequest` is an alias of `VerificationSubmitInput`.
+
+### Add an agent (preview)
+
+`client.enterprise().agents().onboard(..)` adds an agent in one request: their workspace, a hosted opt-in page, a
+toll-free number, the toll-free verification, and optionally an invitation and
+an API key. It runs in the background; read progress with `get(id)`. Your account
+needs the feature turned on; until then both calls answer 403
+`feature_disabled`.
+
+Leave out `.toll_free_number(..)` and a toll-free number is bought, which costs money. Pass the
+number already on the workspace's verification to reuse it.
+
+```rust
+use sendly::{
+    AgentApiKeyOptions, AgentBusinessAddress, AgentBusinessContact, AgentBusinessDetails,
+    IdempotentRequestOptions, OnboardAgentRequest,
+};
+
+let business = AgentBusinessDetails::new(
+    "Ada Lovelace Insurance LLC",
+    "https://adainsurance.example",
+    AgentBusinessAddress::new("1 Main St", "Austin", "TX", "78701"),
+    AgentBusinessContact::new("Ada", "Lovelace", "ada@adainsurance.example", "+15125550100"),
+    "12-3456789",
+    "Insurance Services",
+    "Policy reminders and quotes for customers who opted in.",
+    "Hi Ada, your policy renews on 1 Jan. Reply STOP to opt out.",
+);
+let request = OnboardAgentRequest::new("crm-agent-42", "Ada Lovelace Insurance", business)
+    .api_key(AgentApiKeyOptions::new().name("CRM key").key_type("live"));
+
+let onboarding = client
+    .enterprise()
+    .agents()
+    .onboard_with_options(request, IdempotentRequestOptions::new().idempotency_key("onboard-crm-agent-42"))
+    .await?;
+
+let status = client.enterprise().agents().get(&onboarding.id).await?;
+for step in &status.steps {
+    println!("{}: {}", step.name, step.status);
+}
+```
+
+The same external id always returns the same onboarding; sent again after a
+failure, it restarts from the failed step. The steps are `workspace`,
+`opt_in_page`, `phone_number`, `verification`, `invitation` and `api_key`. The
+key's secret appears once, on the first read after the `api_key` step
+completes.
 
 ### Workspace Management
 

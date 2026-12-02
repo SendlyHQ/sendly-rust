@@ -8,6 +8,7 @@ use crate::campaigns::CampaignsResource;
 use crate::contacts::ContactsResource;
 use crate::conversations::ConversationsResource;
 use crate::drafts::DraftsResource;
+use crate::embed::EmbedResource;
 use crate::enterprise::EnterpriseResource;
 use crate::error::{ApiErrorResponse, Error, Result};
 use crate::labels::LabelsResource;
@@ -29,7 +30,7 @@ use crate::whatsapp::WhatsAppResource;
 pub const DEFAULT_BASE_URL: &str = "https://sendly.live/api/v1";
 
 /// SDK version.
-pub const VERSION: &str = "9.1.0";
+pub const VERSION: &str = "9.2.0";
 
 /// Configuration for the Sendly client.
 #[derive(Debug, Clone)]
@@ -258,6 +259,11 @@ impl Sendly {
     /// voices).
     pub fn voice(&self) -> VoiceResource {
         VoiceResource::new(self)
+    }
+
+    /// Returns the Embed resource (Sendly components inside your own app).
+    pub fn embed(&self) -> EmbedResource<'_> {
+        EmbedResource::new(self)
     }
 
     /// Makes a GET request.
