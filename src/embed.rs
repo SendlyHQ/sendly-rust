@@ -18,7 +18,7 @@ pub enum EmbedComponent {
     /// Where the workspace's number verification stands.
     #[serde(rename = "verification-status")]
     VerificationStatus,
-    /// Shown disabled until calling from an embed is available.
+    /// A phone that calls the contact from the browser.
     #[serde(rename = "call-button")]
     CallButton,
 }

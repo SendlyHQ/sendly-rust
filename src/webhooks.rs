@@ -172,6 +172,16 @@ pub enum WebhookEventType {
     CallSummarized,
     #[serde(rename = "call.transferred")]
     CallTransferred,
+    #[serde(rename = "call.initiated")]
+    CallInitiated,
+    #[serde(rename = "call.ringing")]
+    CallRinging,
+    #[serde(rename = "call.no_answer")]
+    CallNoAnswer,
+    #[serde(rename = "call.machine_detected")]
+    CallMachineDetected,
+    #[serde(rename = "call.transcribed")]
+    CallTranscribed,
     #[serde(rename = "short_code.action_required")]
     ShortCodeActionRequired,
     #[serde(rename = "short_code.rejected")]
